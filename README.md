@@ -2,14 +2,16 @@
 
 A standalone utility that periodically checks whether both participants in a direct
 message (DM) room have read each message, then deletes messages that both have read.
-It does not modify Rocket.Chat itself.
+It does not modify Rocket.Chat itself. An optional client-side custom script (also
+zero source changes) covers clients that miss deletion events while backgrounded or
+disconnected; see the [companion script](#companion-client-side-reconcile-script-optional) below.
 
 ## How It Works
 
 | Stage | Method | Reason |
 |---|---|---|
 | Read detection | Read-only MongoDB access: read each participant's `ls` (last-read timestamp) from `rocketchat_subscription`, and consider a message read by both when `ts <= min(both ls values)` | Rocket.Chat Community Edition's REST API can only inspect the caller's subscription and has no administrative API for another user's read state (`read_receipts` per-message receipts are an Enterprise Edition/license feature). A direct local database connection is the most reliable option in a test environment. |
-| Deletion | REST `POST /v1/chat.delete` with administrator credentials and `asUser=true` to delete as the message author | Starting with Rocket.Chat 8.x, `canDeleteMessage` requires the deleting user to have access to the room. An administrator who is not a participant may be rejected when deleting another user's DM. The `asUser` path validates only the caller's `force-delete-message` permission (administrators normally have it). The API broadcasts `notify.deleteMessage`, so messages disappear from the UI in real time for connected participants. Direct database deletion requires the other participant to refresh. |
+| Deletion | REST `POST /v1/chat.delete` with administrator credentials and `asUser=true` to delete as the message author | Starting with Rocket.Chat 8.x, `canDeleteMessage` requires the deleting user to have access to the room. An administrator who is not a participant may be rejected when deleting another user's DM. The `asUser` path validates only the caller's `force-delete-message` permission (administrators normally have it). The API broadcasts `notify.deleteMessage`, so messages disappear from the UI in real time for connected participants; a client that is backgrounded or disconnected at that moment misses the event (see the [companion client script](#companion-client-side-reconcile-script-optional)). Direct database deletion requires the other participant to refresh. |
 | Scheduling | Local polling every 30 seconds by default | A message is deleted on the next poll after both participants have read it, which satisfies the five-minute requirement. Failed polls are retried on the next cycle. |
 
 The operation is naturally idempotent: deleted messages disappear from MongoDB query
@@ -84,6 +86,36 @@ but the host cannot resolve that name. Therefore, a host connection must add
 
 Rocket.Chat 8.x uses singular collection names (`rocketchat_room`,
 `rocketchat_message`, and `rocketchat_subscription`), and the script queries these names.
+
+## Companion: client-side reconcile script (optional)
+
+The `notify.deleteMessage` event broadcast by `chat.delete` is fire-and-forget: it is
+neither persisted nor replayed. A client that is in the background (desktop window
+minimized or unfocused, mobile browser backgrounded) and happens to be disconnected at
+that moment misses the event. After reconnecting, Rocket.Chat only backfills new
+messages (`loadMissedMessages`) and does not replay deletions, so the deleted message
+stays on screen until a full page reload.
+
+[`custom-script.js`](custom-script.js) closes this gap through Rocket.Chat's built-in
+Custom Script mechanism (again with zero source changes): when the user returns to the
+foreground, it compares the messages rendered in the current `/direct/` room with the
+latest messages on the server, and removes any message that exists locally but not on
+the server by reusing the client's own deletion handling.
+
+| Item | Details |
+|---|---|
+| Install | Administration → Settings → Layout → Custom Scripts → **Custom Script for Logged In Users**. Paste the entire contents of `custom-script.js` and save. Clients must do a **full page reload** once for it to take effect (the script is injected at page load). If the setting already contains other scripts, append the IIFE at the end of the file after them (the server wraps them all in a single handler) |
+| Trigger | `visibilitychange` / window `focus`; a check runs only after being away (hidden or unfocused) for ≥30s, with ≥30s between checks. If the connection has not been restored yet on return, it waits for reconnection (up to 60s) |
+| Scope | Only rooms whose URL is `/direct/…`; the latest ≤200 regular messages (system messages and pending outgoing messages are ignored) |
+| Requirement | `Message_ShowDeletedStatus` disabled (same as Caveat 1). When enabled, deletion becomes a message update event, which the script does not handle |
+| Debugging | Set `DEBUG` to `true` at the top of the file; after returning to the foreground, a one-line reconcile result is shown in the bottom-left corner of the page (no devtools needed on a phone) |
+
+Verified on Rocket.Chat 8.5.5 with desktop Chrome and Android Chrome 159 (legacy DDP
+transport, i.e. `SDK_DDP_Transport_Enabled` off). The script relies on client internals
+(frame dispatch on `Meteor.connection._stream`, the `data-mid`/`data-own` attributes on
+message DOM nodes) and may break after an upgrade; if it does, it simply does nothing.
+It cannot delete anything on the server: the injected event is local-only and is never
+sent to the server.
 
 ## Caveats
 
