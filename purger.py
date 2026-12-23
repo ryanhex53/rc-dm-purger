@@ -172,20 +172,26 @@ def validate_room_is_dm(db, room_id: str) -> None:
     logging.debug("Room validation passed: DM %s", room.get("usernames"))
 
 
-def get_min_read_ts(db, room_id: str):
-    """Return the minimum last-read timestamp for both DM participants."""
+def get_read_state(db, room_id: str):
+    """Return (both_read_ts, last_read_ts) for the DM participants.
+
+    both_read_ts = min(ls): messages with ts <= both_read_ts have been read by
+    both participants. last_read_ts = max(ls): when the later participant last
+    read, which bounds the time the eligible messages finished being read by
+    both. Returns (None, None) when the read state cannot be determined.
+    """
     subs = list(db.rocketchat_subscription.find({"rid": room_id}, {"u._id": 1, "ls": 1}))
     if len(subs) < 2:
         logging.warning("Room %s has fewer than two subscriptions (%d); skipping cycle", room_id, len(subs))
-        return None
+        return None, None
     ls_values = [s["ls"] for s in subs if s.get("ls")]
     if len(ls_values) < 2:
         logging.debug("A participant has never opened the room; deleting no messages")
-        return None
-    return min(ls_values)
+        return None, None
+    return min(ls_values), max(ls_values)
 
 
-def get_due_message_ids(db, room_id: str, min_ls, batch: int) -> list:
+def get_due_message_ids(db, room_id: str, both_read_ts, batch: int) -> list:
     """Return IDs of messages read by both participants, oldest first.
 
     PyMongo returns naive UTC datetime values, so ts and ls can be compared directly.
@@ -201,7 +207,7 @@ def get_due_message_ids(db, room_id: str, min_ls, batch: int) -> list:
         },
         {"ts": 1},
     ).sort("ts", 1).limit(batch)
-    return [m["_id"] for m in messages if m["ts"] <= min_ls]
+    return [m["_id"] for m in messages if m["ts"] <= both_read_ts]
 
 
 # ---------------------------------------------------------------------------
@@ -209,27 +215,31 @@ def get_due_message_ids(db, room_id: str, min_ls, batch: int) -> list:
 # ---------------------------------------------------------------------------
 
 def run_cycle(db, client: RcClient, room_id: str, cfg: dict):
-    min_ls = get_min_read_ts(db, room_id)
-    if min_ls is None:
+    both_read_ts, last_read_ts = get_read_state(db, room_id)
+    if both_read_ts is None:
         return
 
-    # Grace period: wait N minutes from the slower participant's read position.
-    # If both participants keep reading, the read position advances and deletion
-    # remains postponed until the conversation is inactive for N minutes.
+    # Grace period: wait N minutes after both participants finished reading.
+    # The later participant's read position (max ls) bounds when the eligible
+    # messages finished being read by both, so the timer must start there;
+    # starting from min ls would let the delay elapse while the later
+    # participant is only just now reading the backlog. If either participant
+    # keeps reading, max ls advances and deletion stays postponed until the
+    # room has been quiet for N minutes.
     if cfg["delay_minutes"] > 0:
-        eligible_at = min_ls + timedelta(minutes=cfg["delay_minutes"])
+        eligible_at = last_read_ts + timedelta(minutes=cfg["delay_minutes"])
         now = datetime.utcnow()
         if now < eligible_at:
             logging.debug(
-                "Both participants read through %s; RC_DELAY_MINUTES=%s requires waiting until %s (%d seconds remaining)",
-                min_ls, cfg["delay_minutes"], eligible_at, (eligible_at - now).total_seconds(),
+                "Last participant read through %s; RC_DELAY_MINUTES=%s requires waiting until %s (%d seconds remaining)",
+                last_read_ts, cfg["delay_minutes"], eligible_at, (eligible_at - now).total_seconds(),
             )
             return
 
-    due_ids = get_due_message_ids(db, room_id, min_ls, cfg["batch"])
+    due_ids = get_due_message_ids(db, room_id, both_read_ts, cfg["batch"])
     if not due_ids:
         return
-    logging.debug("Both participants read through %s; %d messages are due", min_ls, len(due_ids))
+    logging.debug("Both participants read through %s; %d messages are due", both_read_ts, len(due_ids))
     deleted = 0
     for msg_id in due_ids:
         try:
