@@ -18,15 +18,23 @@ How it works:
     The server broadcasts notify.deleteMessage, removing messages from connected
     clients immediately.
 
+  - When RC_DELAY_MINUTES > 0, the script records when each message is first
+    observed as read by both participants in a lightweight local JSON state file
+    (RC_STATE_FILE, default .purger_state.json). This keeps per-message grace
+    timers accurate across active chats, idle rooms, backlog catch-up, and
+    separate --once / crontab invocations.
+
 All configuration is provided through environment variables (see README.md).
 The polling interval defaults to 30 seconds.
 """
 
+import json
 import logging
 import os
 import sys
+import tempfile
 import time
-from datetime import datetime, timedelta
+from typing import Optional
 
 import requests
 from pymongo import MongoClient
@@ -62,9 +70,13 @@ def load_config() -> dict:
         raise SystemExit(
             f"Invalid RC_LOG_LEVEL: {log_level}; choose one of: {', '.join(sorted(LOG_LEVELS))}"
         )
+    default_state_file = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), ".purger_state.json"
+    )
+    raw_state_file = os.getenv("RC_STATE_FILE", "").strip()
     cfg = {
         "rc_url": os.getenv("RC_URL", "http://localhost:3000").rstrip("/"),
-        "mongo_url": os.getenv("MONGO_URL", "mongodb://localhost:27017"),
+        "mongo_url": os.getenv("MONGO_URL", "mongodb://127.0.0.1:27017/?directConnection=true"),
         "mongo_db": os.getenv("MONGO_DB", "rocketchat"),
         "admin_user": os.getenv("RC_ADMIN_USER", ""),
         "admin_pass": os.getenv("RC_ADMIN_PASS", ""),
@@ -72,12 +84,21 @@ def load_config() -> dict:
         # Comma-separated usernames of both DM participants; ignored when RC_ROOM_ID is set
         "usernames": os.getenv("RC_DM_USERNAMES", ""),
         "poll_seconds": float(os.getenv("RC_POLL_SECONDS", "30")),
-        # Minutes to wait after both participants read (0 deletes immediately; decimals allowed)
+        # Minutes to wait after a message is first observed as read by both participants
+        # (0 deletes immediately; decimals allowed)
         "delay_minutes": float(os.getenv("RC_DELAY_MINUTES", "0")),
+        # Local JSON file for per-message read timers (used only when RC_DELAY_MINUTES > 0)
+        "state_file": os.path.abspath(raw_state_file) if raw_state_file else default_state_file,
         # Maximum messages to attempt per cycle (avoid deleting too many at once)
         "batch": int(os.getenv("RC_BATCH", "200")),
         "log_level": log_level,
     }
+    if cfg["delay_minutes"] < 0:
+        raise SystemExit(
+            f"Invalid RC_DELAY_MINUTES: {cfg['delay_minutes']}; must be >= 0"
+        )
+    if cfg["batch"] < 1:
+        raise SystemExit(f"Invalid RC_BATCH: {cfg['batch']}; must be >= 1")
     missing = [k for k in ("admin_user", "admin_pass") if not cfg[k]]
     if missing:
         raise SystemExit(f"Missing required environment variables: {', '.join(missing)}")
@@ -172,82 +193,170 @@ def validate_room_is_dm(db, room_id: str) -> None:
     logging.debug("Room validation passed: DM %s", room.get("usernames"))
 
 
-def get_read_state(db, room_id: str):
-    """Return (both_read_ts, last_read_ts) for the DM participants.
+def get_min_read_ts(db, room_id: str):
+    """Return min(ls) for the DM participants, or None if unavailable.
 
-    both_read_ts = min(ls): messages with ts <= both_read_ts have been read by
-    both participants. last_read_ts = max(ls): when the later participant last
-    read, which bounds the time the eligible messages finished being read by
-    both. Returns (None, None) when the read state cannot be determined.
+    Messages with ts <= min(ls) have been read by both participants.
     """
     subs = list(db.rocketchat_subscription.find({"rid": room_id}, {"u._id": 1, "ls": 1}))
     if len(subs) < 2:
         logging.warning("Room %s has fewer than two subscriptions (%d); skipping cycle", room_id, len(subs))
-        return None, None
+        return None
     ls_values = [s["ls"] for s in subs if s.get("ls")]
     if len(ls_values) < 2:
         logging.debug("A participant has never opened the room; deleting no messages")
-        return None, None
-    return min(ls_values), max(ls_values)
+        return None
+    return min(ls_values)
 
 
-def get_due_message_ids(db, room_id: str, both_read_ts, batch: int) -> list:
-    """Return IDs of messages read by both participants, oldest first.
-
-    PyMongo returns naive UTC datetime values, so ts and ls can be compared directly.
-    """
-    messages = db.rocketchat_message.find(
+def get_both_read_message_ids(db, room_id: str, min_room_ls, limit: int = 0) -> list:
+    """Return IDs of messages with ts <= min_room_ls, oldest first."""
+    cursor = db.rocketchat_message.find(
         {
             "rid": room_id,
+            "ts": {"$lte": min_room_ls},
             "t": {"$nin": list(EXCLUDED_TYPES)},
             "_hidden": {"$ne": True},
             # Do not delete pinned messages or messages starred by either participant
             "pinned": {"$ne": True},
             "starred.0": {"$exists": False},
         },
-        {"ts": 1},
-    ).sort("ts", 1).limit(batch)
-    return [m["_id"] for m in messages if m["ts"] <= both_read_ts]
+        {"_id": 1},
+    ).sort("ts", 1)
+    if limit > 0:
+        cursor = cursor.limit(limit)
+    return [m["_id"] for m in cursor]
+
+
+# ---------------------------------------------------------------------------
+# Local read-observation state (used only when RC_DELAY_MINUTES > 0)
+# ---------------------------------------------------------------------------
+
+def load_seen_state(path: str, room_id: str) -> dict:
+    """Load per-message first-both-read timestamps for room_id from JSON."""
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        logging.warning("Failed to load state file %s; starting fresh: %s", path, exc)
+        return {}
+    if not isinstance(data, dict) or data.get("room_id") != room_id:
+        logging.debug("State file %s does not match room %s; starting fresh", path, room_id)
+        return {}
+    raw_seen = data.get("seen")
+    if not isinstance(raw_seen, dict):
+        return {}
+    return {
+        k: float(v)
+        for k, v in raw_seen.items()
+        if isinstance(k, str) and isinstance(v, (int, float))
+    }
+
+
+def save_seen_state(path: str, room_id: str, seen: dict) -> None:
+    """Atomically write compact JSON state for room_id."""
+    abs_path = os.path.abspath(path)
+    parent_dir = os.path.dirname(abs_path)
+    os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent_dir,
+            prefix=".purger_state.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump({"room_id": room_id, "seen": seen}, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
 
-def run_cycle(db, client: RcClient, room_id: str, cfg: dict):
-    both_read_ts, last_read_ts = get_read_state(db, room_id)
-    if both_read_ts is None:
+def run_cycle(db, client: RcClient, room_id: str, cfg: dict, seen: Optional[dict] = None):
+    min_room_ls = get_min_read_ts(db, room_id)
+    if min_room_ls is None:
         return
 
-    # Grace period: wait N minutes after both participants finished reading.
-    # The later participant's read position (max ls) bounds when the eligible
-    # messages finished being read by both, so the timer must start there;
-    # starting from min ls would let the delay elapse while the later
-    # participant is only just now reading the backlog. If either participant
-    # keeps reading, max ls advances and deletion stays postponed until the
-    # room has been quiet for N minutes.
-    if cfg["delay_minutes"] > 0:
-        eligible_at = last_read_ts + timedelta(minutes=cfg["delay_minutes"])
-        now = datetime.utcnow()
-        if now < eligible_at:
-            logging.debug(
-                "Last participant read through %s; RC_DELAY_MINUTES=%s requires waiting until %s (%d seconds remaining)",
-                last_read_ts, cfg["delay_minutes"], eligible_at, (eligible_at - now).total_seconds(),
-            )
+    delay_seconds = cfg["delay_minutes"] * 60.0
+    if delay_seconds == 0:
+        due_ids = get_both_read_message_ids(db, room_id, min_room_ls, limit=cfg["batch"])
+        if not due_ids:
+            return
+        logging.debug("Both participants read through %s; %d messages are due", min_room_ls, len(due_ids))
+        deleted = 0
+        for msg_id in due_ids:
+            try:
+                if client.delete_message(room_id, msg_id):
+                    deleted += 1
+            except requests.RequestException as exc:
+                logging.error("Network error deleting %s; retrying next cycle: %s", msg_id, exc)
+        logging.debug("Cycle deletion complete: %d/%d", deleted, len(due_ids))
+        return
+
+    if seen is None:
+        seen = {}
+    read_ids = get_both_read_message_ids(db, room_id, min_room_ls)
+    read_id_set = set(read_ids)
+    now = time.time()
+    dirty = False
+
+    try:
+        stale_ids = [mid for mid in seen if mid not in read_id_set]
+        for stale_id in stale_ids:
+            del seen[stale_id]
+            dirty = True
+
+        for mid in read_ids:
+            if mid not in seen:
+                seen[mid] = now
+                dirty = True
+
+        due_ids = [mid for mid in read_ids if now - seen[mid] >= delay_seconds][: cfg["batch"]]
+        if not due_ids:
+            if read_ids:
+                next_due_in = min(delay_seconds - (now - seen[mid]) for mid in read_ids)
+                logging.debug(
+                    "Tracking %d both-read message(s) in grace period; next due in %d seconds",
+                    len(read_ids), max(0, int(next_due_in)),
+                )
             return
 
-    due_ids = get_due_message_ids(db, room_id, both_read_ts, cfg["batch"])
-    if not due_ids:
-        return
-    logging.debug("Both participants read through %s; %d messages are due", both_read_ts, len(due_ids))
-    deleted = 0
-    for msg_id in due_ids:
-        try:
-            if client.delete_message(room_id, msg_id):
-                deleted += 1
-        except requests.RequestException as exc:
-            logging.error("Network error deleting %s; retrying next cycle: %s", msg_id, exc)
-    logging.debug("Cycle deletion complete: %d/%d", deleted, len(due_ids))
+        logging.debug(
+            "Both participants read through %s; %d/%d message(s) are due",
+            min_room_ls, len(due_ids), len(read_ids),
+        )
+        deleted = 0
+        for msg_id in due_ids:
+            try:
+                if client.delete_message(room_id, msg_id):
+                    deleted += 1
+                    seen.pop(msg_id, None)
+                    dirty = True
+            except requests.RequestException as exc:
+                logging.error("Network error deleting %s; retrying next cycle: %s", msg_id, exc)
+        logging.debug("Cycle deletion complete: %d/%d", deleted, len(due_ids))
+    finally:
+        if dirty:
+            try:
+                save_seen_state(cfg["state_file"], room_id, seen)
+            except OSError as exc:
+                logging.error("Failed to save state file %s: %s", cfg["state_file"], exc)
 
 
 def main():
@@ -263,10 +372,11 @@ def main():
     room_id = cfg["room_id"] or resolve_room_id(db, cfg["usernames"])
     validate_room_is_dm(db, room_id)
     client = RcClient(cfg)
+    seen = load_seen_state(cfg["state_file"], room_id) if cfg["delay_minutes"] > 0 else {}
 
     if "--once" in sys.argv:  # One-shot mode for cron
         try:
-            run_cycle(db, client, room_id, cfg)
+            run_cycle(db, client, room_id, cfg, seen)
         except Exception:
             logging.exception("Cycle processing failed")
             sys.exit(1)
@@ -279,7 +389,7 @@ def main():
     try:
         while True:
             try:
-                run_cycle(db, client, room_id, cfg)
+                run_cycle(db, client, room_id, cfg, seen)
             except requests.RequestException as exc:
                 logging.error("Network error; skipping cycle: %s", exc)
             except Exception:

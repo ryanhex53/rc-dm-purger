@@ -55,21 +55,33 @@ Configuration can be provided as environment variables or in `.env`.
 | Variable | Description | Default |
 |---|---|---|
 | `RC_URL` | Rocket.Chat base URL | `http://localhost:3000` |
-| `MONGO_URL` / `MONGO_DB` | Read-only MongoDB connection and database name | `mongodb://localhost:27017` / `rocketchat` |
+| `MONGO_URL` / `MONGO_DB` | Read-only MongoDB connection and database name | `mongodb://127.0.0.1:27017/?directConnection=true` / `rocketchat` |
 | `RC_ADMIN_USER` / `RC_ADMIN_PASS` | Administrator credentials (required) | — |
 | `RC_DM_USERNAMES` | Comma-separated usernames of both DM participants (recommended) | — |
 | `RC_ROOM_ID` | Direct room `_id`; choose either this or `RC_DM_USERNAMES` | — |
 | `RC_POLL_SECONDS` | Polling interval in seconds | `30` |
-| `RC_DELAY_MINUTES` | Delay after both participants read a message before deleting it (`0` deletes immediately; decimals are supported, e.g. `0.5` is 30 seconds) | `0` |
+| `RC_DELAY_MINUTES` | Delay after a message is first observed as read by both participants before deleting it (`0` deletes immediately; decimals are supported, e.g. `0.5` is 30 seconds) | `0` |
+| `RC_STATE_FILE` | Local JSON file storing per-message read-observation timestamps (used only when `RC_DELAY_MINUTES > 0`) | `.purger_state.json` (in script directory) |
 | `RC_BATCH` | Maximum messages to attempt per poll | `200` |
 | `RC_LOG_LEVEL` | Log level; `INFO` logs warnings and errors, while `DEBUG` shows detailed activity | `INFO` |
 
-The `RC_DELAY_MINUTES` grace period starts from the LATER participant's read time
-(the maximum `ls`): that is when the eligible messages finished being read by both.
-Nothing is deleted within N minutes of either participant's most recent read, so
-whether one participant keeps reading or comes back later to catch up on a backlog
-the other participant read long ago, deletion stays postponed until the room has
-been quiet for N minutes.
+When `RC_DELAY_MINUTES > 0`, the script records the local timestamp when each
+message is first observed as read by both participants in `RC_STATE_FILE`
+(default `.purger_state.json` next to `purger.py`). That per-message timer ensures:
+
+- **Active conversations:** older read messages are deleted continuously once
+  their individual N-minute grace period expires.
+- **Idle rooms:** once both participants stop chatting and close the room, all
+  remaining read messages are still deleted after N minutes.
+- **Backlog catch-up:** messages that were unread by one participant do not enter
+  the state file until both have read them, so a returning reader still gets the
+  full N-minute grace period.
+
+The state file works across both continuous polling and `crontab --once` runs.
+It stores only messages currently inside the grace window, removes entries once
+messages are deleted (or starred/pinned/removed), and is written atomically only
+when its contents change. When `RC_DELAY_MINUTES` is `0`, the state file is not
+read or created.
 
 **Messages that are not deleted:** pinned messages and messages starred by either
 participant are excluded directly by the query (`pinned: {$ne: true}` and

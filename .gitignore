@@ -1,1 +1,3 @@
 __pycache__/
+.purger_state.json
+.purger_state.*.tmp

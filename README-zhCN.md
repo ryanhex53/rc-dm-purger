@@ -46,19 +46,26 @@ cron 直接调用 venv 里的 python(无需 source activate),最小粒度 1 分�
 配置项(环境变量,或写入 `.env`):| 变量 | 说明 | 默认 |
 |---|---|---|
 | `RC_URL` | Rocket.Chat 地址 | `http://localhost:3000` |
-| `MONGO_URL` / `MONGO_DB` | 只读连接的 Mongo 及库名 | `mongodb://localhost:27017` / `rocketchat` |
+| `MONGO_URL` / `MONGO_DB` | 只读连接的 Mongo 及库名 | `mongodb://127.0.0.1:27017/?directConnection=true` / `rocketchat` |
 | `RC_ADMIN_USER` / `RC_ADMIN_PASS` | 管理员账号(必填) | — |
 | `RC_DM_USERNAMES` | DM 双方用户名,逗号分隔(推荐) | — |
 | `RC_ROOM_ID` | 或直接给房间 `_id`(与上者二选一) | — |
 | `RC_POLL_SECONDS` | 轮询间隔(秒) | `30` |
-| `RC_DELAY_MINUTES` | 双方都已读后延迟多少分钟再删(0=已读即删;支持小数,如 `0.5`=30 秒) | `0` |
+| `RC_DELAY_MINUTES` | 首次观测到某条消息双方都已读后延迟多少分钟再删(0=已读即删;支持小数,如 `0.5`=30 秒) | `0` |
+| `RC_STATE_FILE` | 记录每条消息首次双读时间戳的本地 JSON 文件(仅 `RC_DELAY_MINUTES > 0` 时使用) | 脚本目录下的 `.purger_state.json` |
 | `RC_BATCH` | 每轮最多删多少条 | `200` |
 | `RC_LOG_LEVEL` | 日志级别；默认 `INFO` 只记录警告和错误，设为 `DEBUG` 可查看详细运行过程 | `INFO` |
 
-`RC_DELAY_MINUTES` 的宽限期从**后读到的一方**(max `ls`)时刻起算——双方都读完,
-完成时刻取决于补读的一方。任意一方最后阅读后 N 分钟内都不会删:无论是一方持续
-在读,还是一方回来补读对方早已读过的历史消息,删除都会一直顺延,直到房间静默
-满 N 分钟才清场。
+当 `RC_DELAY_MINUTES > 0` 时,脚本会在 `RC_STATE_FILE`(默认是 `purger.py` 同目录的
+`.purger_state.json`)中逐条记录“首次观测到双方已读”的本地时间戳,同时满足三个场景:
+
+- **持续聊天:** 每条消息满 N 分钟后会陆续滚出删除,不会因为聊天不停而一直积压。
+- **聊完离开:** 即使双方不再打开房间,最后残留的已读消息也会在 N 分钟后全部清空。
+- **离线补读:** 未双读的积压消息不会提前进入状态文件,对方上线补读后仍享有完整的 N 分钟宽限期。
+
+该状态文件同时兼容常驻轮询模式和 `crontab --once` 模式。文件中只保存当前处于宽限期
+内的消息 ID,删除(或加星标/置顶/手动删除)后会自动清理,且仅在内容变化时原子写入;
+当 `RC_DELAY_MINUTES` 为 `0` 时不会读取或创建状态文件。
 
 **不删除的消息**:置顶(pinned)的消息、被任意一方加星标(starred)的消息,
 查询条件里直接排除(`pinned: {$ne: true}`、`starred.0: {$exists: false}`)。
